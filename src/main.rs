@@ -81,7 +81,57 @@ fn fmt_views(v: f64) -> String {
     else { format!("{v:.0} vistas") }
 }
 
+fn text_of(v: &serde_json::Value) -> String {
+    v["simpleText"].as_str().map(String::from)
+        .or_else(|| v["runs"][0]["text"].as_str().map(String::from))
+        .unwrap_or_default()
+}
+
+fn collect_videos(v: &serde_json::Value, out: &mut Vec<Video>) {
+    match v {
+        serde_json::Value::Object(m) => {
+            if let Some(r) = m.get("videoRenderer") {
+                if let Some(id) = r["videoId"].as_str() {
+                    out.push(Video {
+                        id: id.to_string(),
+                        title: text_of(&r["title"]),
+                        channel: text_of(&r["ownerText"]),
+                        duration: text_of(&r["lengthText"]),
+                        views: text_of(&r["viewCountText"]),
+                    });
+                }
+                return;
+            }
+            for x in m.values() { collect_videos(x, out); }
+        }
+        serde_json::Value::Array(a) => for x in a { collect_videos(x, out); },
+        _ => {}
+    }
+}
+
+/// Búsqueda directa a la API interna de YouTube: ~1 s, sin lanzar yt-dlp.
+fn search_fast(query: &str) -> Result<Vec<Video>, String> {
+    let body = serde_json::json!({
+        "context": {"client": {"clientName": "WEB", "clientVersion": "2.20241201.00.00", "hl": "es", "gl": "MX"}},
+        "query": query,
+        "params": "EgIQAQ=="
+    });
+    let resp = ureq::post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .timeout(std::time::Duration::from_secs(10))
+        .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36")
+        .send_json(body)
+        .map_err(|e| e.to_string())?;
+    let j: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
+    let mut v = Vec::new();
+    collect_videos(&j, &mut v);
+    if v.is_empty() { Err("sin resultados".into()) } else { Ok(v) }
+}
+
 fn search(query: &str) -> Result<Vec<Video>, String> {
+    search_fast(query).or_else(|_| search_ytdlp(query))
+}
+
+fn search_ytdlp(query: &str) -> Result<Vec<Video>, String> {
     let out = hide(
         Command::new(tool("yt-dlp"))
             .args(["--flat-playlist", "-J", "--no-warnings", "--no-playlist"])
@@ -291,4 +341,20 @@ fn main() -> eframe::Result {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         Ok(Box::new(App::new()))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_innertube() {
+        let j: serde_json::Value = serde_json::from_str(r#"{"contents":{"a":[{"itemSectionRenderer":{"contents":[
+        {"videoRenderer":{"videoId":"abc","title":{"runs":[{"text":"Hola"}]},"ownerText":{"runs":[{"text":"Canal"}]},
+        "lengthText":{"simpleText":"3:21"},"viewCountText":{"simpleText":"1,2 M de vistas"}}},
+        {"adSlotRenderer":{}}]}}]}}"#).unwrap();
+        let mut v = vec![];
+        collect_videos(&j, &mut v);
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].id.as_str(), v[0].title.as_str(), v[0].duration.as_str()), ("abc", "Hola", "3:21"));
+    }
 }
