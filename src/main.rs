@@ -22,6 +22,7 @@ struct Video {
 enum Msg {
     Results(Result<Vec<Video>, String>),
     Thumb(String, Option<egui::ColorImage>),
+    Status(String),
 }
 
 struct App {
@@ -190,7 +191,7 @@ impl App {
         let q = self.query.trim().to_string();
         if q.is_empty() { return; }
         if q.starts_with("http://") || q.starts_with("https://") {
-            self.play(&q);
+            self.play(&q, ctx);
             return;
         }
         self.searching = true;
@@ -202,7 +203,7 @@ impl App {
         });
     }
 
-    fn play(&mut self, url: &str) {
+    fn play(&mut self, url: &str, ctx: &egui::Context) {
         let h = QUALITIES[self.quality].1;
         let fmt = if self.audio_only {
             "bestaudio/best".to_string()
@@ -212,14 +213,36 @@ impl App {
         let mut cmd = Command::new(tool("mpv"));
         cmd.arg(format!("--ytdl-format={fmt}"))
             .args(["--hwdec=auto-safe", "--force-window=yes", "--cache=yes", "--demuxer-max-bytes=64MiB", "--demuxer-max-back-bytes=16MiB", "--osc=yes", "--keep-open=no"])
+            .arg(format!("--script-opts=ytdl_hook-ytdl_path={}", tool("yt-dlp")))
+            .args(["--msg-level=all=error,ytdl_hook=error"])
             .arg(url)
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         if self.audio_only {
             cmd.arg("--no-video").arg("--force-window=no");
         }
         match hide(&mut cmd).spawn() {
-            Ok(_) => self.status = "Reproduciendo en mpv…".into(),
+            Ok(mut child) => {
+                self.status = "Abriendo en mpv (puede tardar unos segundos)…".into();
+                let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let mut err = String::new();
+                    if let Some(mut se) = child.stderr.take() {
+                        let _ = std::io::Read::read_to_string(&mut se, &mut err);
+                    }
+                    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+                    let msg = if ok && err.trim().is_empty() {
+                        "Listo.".to_string()
+                    } else {
+                        let tail: Vec<&str> = err.lines().rev().take(4).collect();
+                        let tail: Vec<&str> = tail.into_iter().rev().collect();
+                        let _ = std::fs::write("litetube-error.log", &err);
+                        format!("mpv: {}", tail.join(" | "))
+                    };
+                    let _ = tx.send(Msg::Status(msg));
+                    ctx.request_repaint();
+                });
+            }
             Err(e) => self.status = format!("No pude ejecutar mpv ({e}). Ponlo junto al .exe o en el PATH."),
         }
     }
@@ -256,6 +279,7 @@ impl eframe::App for App {
                         Err(e) => self.status = format!("Error: {e}"),
                     }
                 }
+                Msg::Status(m) => self.status = m,
                 Msg::Thumb(id, img) => {
                     if let (Some(img), true) = (img, self.thumbs.contains_key(&id)) {
                         let tex = ctx.load_texture(&id, img, egui::TextureOptions::LINEAR);
@@ -327,7 +351,7 @@ impl eframe::App for App {
                 }
             });
         });
-        if let Some(u) = to_play { self.play(&u); }
+        if let Some(u) = to_play { self.play(&u, ctx); }
     }
 }
 
